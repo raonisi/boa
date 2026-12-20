@@ -1,5 +1,6 @@
 import { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
 import { GOOGLE_CALENDAR_OAUTH_SCOPES } from "@shared/googleCalendar";
+import axios from "axios";
 import type { User } from "../../drizzle/schema";
 import type { Express, Request, Response } from "express";
 import * as db from "../db";
@@ -12,6 +13,54 @@ import {
 import { exchangeGoogleCalendarAuthCode } from "../googleCalendarClient";
 import { storeGoogleCalendarRefreshToken } from "../googleCalendarSync";
 import { sdk } from "./sdk";
+
+const googleOAuthErrorCodes = [
+  "access_denied",
+  "invalid_client",
+  "invalid_grant",
+  "invalid_request",
+  "invalid_scope",
+  "server_error",
+  "temporarily_unavailable",
+  "unauthorized_client",
+  "unsupported_grant_type",
+] as const;
+
+function logGoogleOAuthFailure(flow: "login" | "calendar", error: unknown) {
+  // Axios errors can contain OAuth credentials, tokens and entire requests.
+  if (!axios.isAxiosError<{ error?: unknown }>(error)) {
+    console.error("[OAuth] Google callback failed", {
+      flow,
+      category: "unexpected",
+    });
+    return;
+  }
+
+  const status = error.response?.status;
+  if (
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 400 &&
+    status <= 599
+  ) {
+    const providerError = googleOAuthErrorCodes.find(
+      code => code === error.response?.data?.error
+    );
+    console.error("[OAuth] Google callback failed", {
+      flow,
+      category: "upstream_http",
+      status,
+      ...(providerError ? { providerError } : {}),
+    });
+    return;
+  }
+
+  const category =
+    error.code === "ECONNABORTED" || error.code === "ETIMEDOUT"
+      ? "upstream_timeout"
+      : "upstream_transport";
+  console.error("[OAuth] Google callback failed", { flow, category });
+}
 
 function getQueryParam(req: Request, key: string): string | undefined {
   const value = req.query[key];
@@ -209,7 +258,7 @@ export function registerOAuthRoutes(app: Express) {
         if (e instanceof GoogleLoginError) {
           await logOAuthEvent({
             action: "LOGIN_BLOCKED",
-            metadata: { reason: "google_login_flow", message: e.message },
+            metadata: { reason: "google_login_flow", status: e.statusCode },
             req,
           });
           res.status(e.statusCode).json({ error: e.message });
@@ -244,7 +293,7 @@ export function registerOAuthRoutes(app: Express) {
         metadata: { reason: "google_oauth_failed" },
         req,
       });
-      console.error("[OAuth] Google callback failed", error);
+      logGoogleOAuthFailure("login", error);
       res.status(500).json({ error: "Google OAuth callback failed" });
     }
   });
@@ -311,7 +360,7 @@ export function registerOAuthRoutes(app: Express) {
 
         res.redirect(302, "/google-calendar-integration?connected=1");
       } catch (error) {
-        console.error("[OAuth] Google Calendar callback failed", error);
+        logGoogleOAuthFailure("calendar", error);
         res
           .status(500)
           .json({ error: "Google Calendar OAuth callback failed" });
